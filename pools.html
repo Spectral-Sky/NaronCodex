@@ -167,7 +167,7 @@
 
 <div class="title-bar">
     <h1>&#9670; ALE Pool Metrics</h1>
-    <div class="sub">TLM &amp; Shard pool fill rates &mdash; snapshots every 30 min</div>
+    <div class="sub">TLM &amp; Shard pool fill rates &mdash; snapshots every 1 hour</div>
 </div>
 
 <div id="setup-banner">
@@ -322,13 +322,15 @@ function fetchData() {
             _rawShard.forEach(function(r){ if (r.pool !== 'tlm') _activeShard.add(r.pool); });
         }
 
-        buildFilters();
+       buildFilters();
         renderCharts();
-        document.getElementById('status-txt').textContent = 'Updated ' + new Date().toLocaleTimeString();
+        document.getElementById('status-txt').textContent =
+            'Updated ' + new Date().toLocaleTimeString() +
+            ' (' + _rawTlm.length + ' TLM / ' + _rawShard.length + ' Shard rows)';
         overlay.classList.remove('show');
     }).catch(function(err) {
         console.error(err);
-        document.getElementById('status-txt').textContent = 'Error — see console';
+        document.getElementById('status-txt').textContent = 'Sheet error: ' + err.message;
         overlay.classList.remove('show');
     });
 }
@@ -336,8 +338,12 @@ function fetchData() {
 // ── GViz parser ──────────────────────────────────────────────────────────────
 function parseGviz(text, keys) {
     var match = text.match(/google\.visualization\.Query\.setResponse\(([\s\S]+)\);?\s*$/);
-    if (!match) return [];
+    if (!match) throw new Error('Unexpected gviz response');
     var json = JSON.parse(match[1]);
+    if (json.status === 'error') {
+        var msg = (json.errors && json.errors[0] && json.errors[0].detailed_message) || 'gviz query error';
+        throw new Error(msg);
+    }
     if (!json.table || !json.table.rows) return [];
 
     return json.table.rows.map(function(row) {
