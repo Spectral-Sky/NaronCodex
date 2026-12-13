@@ -179,6 +179,7 @@
     <button class="ctrl-btn time-btn active" id="btn-7D" onclick="setWindow(7)">7D</button>
     <button class="ctrl-btn time-btn" id="btn-30D" onclick="setWindow(30)">30D</button>
     <button class="ctrl-btn" onclick="fetchData()" style="margin-left:6px;">&#8635; REFRESH</button>
+    <button class="ctrl-btn" id="btn-live" onclick="pullLiveChain()">&#9889; LIVE CHAIN</button>
     <span id="status-txt"></span>
 </div>
 
@@ -332,6 +333,88 @@ function fetchData() {
         console.error(err);
         document.getElementById('status-txt').textContent = 'Sheet error: ' + err.message;
         overlay.classList.remove('show');
+    });
+}
+
+    var LIVE_RPC_NODES = [
+    'https://wax.greymass.com',
+    'https://wax.eosusa.io',
+    'https://wax.eosphere.io'
+];
+var _lastLivePullMs = 0;
+
+function fetchChainTable(code, scope, table) {
+    var payload = JSON.stringify({ code: code, scope: scope, table: table, limit: 500, json: true });
+    var i = 0;
+    function attempt() {
+        if (i >= LIVE_RPC_NODES.length) return Promise.reject(new Error('All WAX RPC nodes failed'));
+        var url = LIVE_RPC_NODES[i++] + '/v1/chain/get_table_rows';
+        var opts = {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: payload
+        };
+        if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) {
+            opts.signal = AbortSignal.timeout(5000);
+        }
+        return fetch(url, opts).then(function(r) {
+            return r.ok ? r.json() : attempt();
+        }).catch(attempt);
+    }
+    return attempt().then(function(d) { return (d && d.rows) || []; });
+}
+
+function pullLiveChain() {
+    var nowMs = Date.now();
+    if (nowMs - _lastLivePullMs < 15000) return;
+    _lastLivePullMs = nowMs;
+
+    var btn = document.getElementById('btn-live');
+    var status = document.getElementById('status-txt');
+    btn.disabled = true;
+    status.textContent = 'Querying WAX chain…';
+
+    Promise.all([
+        fetchChainTable('pools.ale', 'pools.ale', 'tlmpools'),
+        fetchChainTable('pools.ale', 'pools.ale', 'shardpools')
+    ]).then(function(res) {
+        var ts = Date.now();
+        var tlmLive = res[0].map(function(p) {
+            var reserve = parseFloat(p.tlm_reserve) || 0;
+            var current = parseFloat(p.tlm_current) || 0;
+            var fillPct = reserve > 0 ? Math.round(current / reserve * 10000) / 100 : 0;
+            return { ts: ts, pool: p.pool, tlm_current: current, fill_pct: fillPct };
+        });
+        var shardLive = res[1].map(function(p) {
+            return {
+                ts: ts,
+                pool: p.pool,
+                shard_current: Number(p.shard_current) || 0,
+                shard_fillrate: Number(p.fillrate_per_hour) || 0
+            };
+        });
+
+        _rawTlm = _rawTlm.filter(function(r) { return !r.live; })
+            .concat(tlmLive.map(function(r) { r.live = true; return r; }));
+        _rawShard = _rawShard.filter(function(r) { return !r.live; })
+            .concat(shardLive.map(function(r) { r.live = true; return r; }));
+
+        if (_activeTlm.size === 0) {
+            _rawTlm.forEach(function(r) { if (r.pool !== 'tlm') _activeTlm.add(r.pool); });
+        }
+        if (_activeShard.size === 0) {
+            _rawShard.forEach(function(r) { if (r.pool !== 'tlm') _activeShard.add(r.pool); });
+        }
+
+        buildFilters();
+        renderCharts();
+        status.textContent = 'Live chain point added ' + new Date(ts).toLocaleTimeString() +
+            ' (' + tlmLive.length + ' TLM / ' + shardLive.length + ' Shard pools)';
+    }).catch(function(err) {
+        _lastLivePullMs = 0;
+        status.textContent = 'Live chain error: ' + err.message;
+    }).finally(function() {
+        btn.disabled = false;
     });
 }
 
