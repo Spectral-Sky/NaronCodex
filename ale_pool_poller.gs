@@ -10,7 +10,7 @@
 //   fill_pct | fillrate_1d_pct | claim_per_hour_pct |
 //   last_reserve_update | last_current_update
 //
-// shardpools columns (4):
+// shardpools columns (5):
 //   snapshot_time | pool | shard_current | fillrate_per_hour | last_current_update
 //
 // After running, publish each sheet as CSV:
@@ -26,7 +26,7 @@ var WAX_NODES = [
 
 var TLM_SHEET   = 'tlmpools';
 var SHARD_SHEET = 'shardpools';
-var MAX_ROWS    = 50000;  // ~70 days at 30-min intervals with ~10 pools
+var MAX_ROWS    = 100000;  // safety cap; rows older than 30 days are compacted daily
 
 // ─────────────────────────────────────────────────────────────────────────────
 // UI MENU
@@ -36,8 +36,8 @@ function onOpen() {
     .createMenu('ALE Pool Poller')
     .addItem('Run Manual Snapshot', 'snapshotManual')
     .addSeparator()
-    .addItem('Setup Auto-Trigger (30 min)', 'createTrigger')
-    .addItem('Remove Auto-Trigger', 'removeTrigger')
+    .addItem('Setup Auto-Trigger (1 hr + daily compact)', 'createPoolTriggers')
+    .addItem('Remove Auto-Trigger', 'removePoolTriggers')
     .addSeparator()
     .addItem('Repair Headers (keeps all data)', 'repairSheets')
     .addItem('⚠ Full Reset (DELETES all data)', 'fullResetSheets')
@@ -248,19 +248,85 @@ function fullResetSheets() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// TRIGGER — 15-minute polling
+// TRIGGER — 1 Hour polling + daily >30-day compaction
 // ─────────────────────────────────────────────────────────────────────────────
-function createTrigger() {
-  removeTrigger();  // clear any existing first
-  ScriptApp.newTrigger('snapshotPools').timeBased().everyMinutes(30).create();
-  SpreadsheetApp.getActiveSpreadsheet().toast('Polling every 30 min.', 'Trigger Set');
-  Logger.log('Trigger created.');
+function createPoolTriggers() {
+  removePoolTriggers();
+  ScriptApp.newTrigger('snapshotPools').timeBased().everyHours(1).create();
+  ScriptApp.newTrigger('compactPoolSheets').timeBased().everyDays(1).atHour(2).create();
+  SpreadsheetApp.getActiveSpreadsheet().toast('Polling every 1 hr; compacting >30d daily.', 'Trigger Set');
+  Logger.log('Pool triggers created.');
 }
 
-function removeTrigger() {
+function removePoolTriggers() {
   ScriptApp.getProjectTriggers().forEach(function(t) {
-    if (t.getHandlerFunction() === 'snapshotPools') ScriptApp.deleteTrigger(t);
+    var fn = t.getHandlerFunction();
+    if (fn === 'snapshotPools' || fn === 'compactPoolSheets') {
+      ScriptApp.deleteTrigger(t);
+    }
   });
+}
+
+function compactPoolSheets() {
+  var cutoffMs = Date.now() - 30 * 86400000;
+  compactOneSheet_(TLM_SHEET, [2, 3, 4, 5, 6, 7], [8, 9], 10, cutoffMs);
+  compactOneSheet_(SHARD_SHEET, [2, 3], [4], 5, cutoffMs);
+}
+
+function compactOneSheet_(name, avgCols, lastCols, width, cutoffMs) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) return;
+  try {
+    compactOneSheetLocked_(name, avgCols, lastCols, width, cutoffMs);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function compactOneSheetLocked_(name, avgCols, lastCols, width, cutoffMs) {
+  var sheet = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name);
+  if (!sheet || sheet.getLastRow() < 3) return;
+
+  var vals = sheet.getRange(2, 1, sheet.getLastRow() - 1, width).getValues();
+  var buckets = {};
+  var recent = [];
+  var oldCount = 0;
+
+  vals.forEach(function(r) {
+    var ts = r[0] instanceof Date ? r[0].getTime() : Date.parse(r[0]);
+    if (!ts || ts >= cutoffMs) {
+      recent.push(r);
+      return;
+    }
+    oldCount++;
+    var day = Utilities.formatDate(new Date(ts), 'UTC', 'yyyy-MM-dd');
+    var key = day + '|' + r[1];
+    if (!buckets[key]) {
+      buckets[key] = { day: day, pool: r[1], n: 0, sums: {}, lasts: {} };
+      avgCols.forEach(function(c) { buckets[key].sums[c] = 0; });
+    }
+    var b = buckets[key];
+    b.n++;
+    avgCols.forEach(function(c) { b.sums[c] += Number(r[c]) || 0; });
+    lastCols.forEach(function(c) { if (r[c] !== '') b.lasts[c] = r[c]; });
+  });
+
+  var dailyRows = Object.keys(buckets).sort().map(function(k) {
+    var b = buckets[k];
+    var out = new Array(width).fill('');
+    out[0] = new Date(b.day + 'T12:00:00Z');
+    out[1] = b.pool;
+    avgCols.forEach(function(c) { out[c] = Math.round((b.sums[c] / b.n) * 10000) / 10000; });
+    lastCols.forEach(function(c) { out[c] = b.lasts[c] || ''; });
+    return out;
+  });
+
+  if (dailyRows.length >= oldCount) return;
+
+  var combined = dailyRows.concat(recent);
+  sheet.getRange(2, 1, vals.length, width).clearContent();
+  sheet.getRange(2, 1, combined.length, width).setValues(combined);
+  sheet.getRange(2, 1, combined.length, 1).setNumberFormat('yyyy-MM-dd HH:mm:ss');
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
